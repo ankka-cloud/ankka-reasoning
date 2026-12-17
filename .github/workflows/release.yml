@@ -1,0 +1,291 @@
+name: release
+
+# A tag is a release, and only a tag publishes anything. `v0.1.0` publishes four things:
+#
+#   release-page   the tag's GitHub release, with the service's and the graph sink's descriptors
+#                  of that version attached
+#   libraries      the four layer modules to https://maven.ankka.cloud, signed:
+#                  cloud.ankka:ankka-reasoning-{graph,belief,market,process}_3
+#   image          the service, to ghcr.io/ankka-cloud/ankka-reasoning:<version> and :latest
+#   marketplace    the documentation as a Claude Code plugin, to ankka-cloud/ankka-marketplace
+#
+# The documentation site is not here: docs.yml publishes it, at the same tag.
+#
+# A tag with a hyphen (v0.2.0-rc.1) is a pre-release: it gets the release page, marked as one, and
+# nothing else. Nothing reaches a registry, because nothing published can be replaced.
+#
+# What has to exist outside this repository, once:
+#   PGP_SECRET, PGP_PASSPHRASE, RELEASE_APP_PRIVATE_KEY and the variable RELEASE_APP_CLIENT_ID
+#       the organisation's, given to this repository: the signing key, and the ankka-release GitHub App,
+#       which pushes to ankka-cloud/maven and ankka-cloud/ankka-marketplace (release-access.yml)
+#   the package ankka-reasoning on ghcr.io made public, after its first push: a new package is
+#       private, and a private image is one nobody can run
+#
+# Maven Central is a second destination for the libraries, off until the repository variable
+# PUBLISH_TO_CENTRAL is `true`; it takes the same files, with the portal's user token in
+# SONATYPE_USERNAME and SONATYPE_PASSWORD.
+#
+# The version is the tag's and comes from git, never from a file: sbt-dynver reads it, and every job
+# refuses a build whose version is not the tag's.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  access:
+    # Before anything is published: the secrets are set and the app may push where this release pushes.
+    uses: ./.github/workflows/release-access.yml
+    secrets: inherit
+
+  release-page:
+    # Created first, so the image job has somewhere to attach to. A re-run finds the release and
+    # leaves it.
+    needs: access
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "release $GITHUB_REF_NAME exists"
+          else
+            prerelease=()
+            [[ "$GITHUB_REF_NAME" == *-* ]] && prerelease=(--prerelease)
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "ankka-reasoning $version" --generate-notes "${prerelease[@]}"
+          fi
+
+  libraries:
+    # The four layer modules, signed, to https://maven.ankka.cloud: the files of ankka-cloud/maven, served by
+    # GitHub Pages. Everything else in the build carries `publish / skip`. The release is built and signed
+    # once into a directory, which is then pushed; the job ends when every file is served.
+    needs: access
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # dynver needs the tags
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - uses: ./.github/actions/maven-central-mirror
+      - name: The version is the tag's, from a clean tree, or nothing is published
+        run: |
+          set -euo pipefail
+          git update-index -q --refresh
+          git diff-index --quiet HEAD -- || { echo "::error::working tree is dirty; dynver would build a -SNAPSHOT, not a release"; git status --porcelain; exit 1; }
+          version="${GITHUB_REF_NAME#v}"
+          # sbt ends its output with a terminal escape and no newline, even to a pipe, so the last
+          # line is not the version: the escapes are taken out and the line that is shaped like a
+          # version is the one read. v0.1.0 published no libraries because this read the escape.
+          built="$(sbt -batch -error -Dsbt.log.noformat=true -Dsbt.supershell=false 'print graph/version' </dev/null \
+            | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | tr -d '\r' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+' | tail -1 | tr -d '[:space:]' || true)"
+          [ "$built" = "$version" ] || { echo "::error::the build's version is '$built', not the tag's '$version'"; exit 1; }
+      # A published version never changes, so a re-run of the tag asks first and publishes nothing again.
+      - name: Is this version already published?
+        id: published
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          url="https://maven.ankka.cloud/cloud/ankka/ankka-reasoning-graph_3/$version/ankka-reasoning-graph_3-$version.pom"
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$url" || true)
+          echo "$url -> $code"
+          if [ "$code" = "200" ]; then
+            echo "::notice::$version is already on maven.ankka.cloud; not publishing it again"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+      # What is about to become permanent is tested here, not only on the pull request that led to
+      # the tag. These four need no Docker and take seconds.
+      - run: sbt graph/test belief/test market/test process/test
+        if: steps.published.outputs.published != 'true'
+      # ci-release imports the key and runs publishSigned, which `reasoning.release.local` points at a
+      # directory (build.sbt), and then the command named here, whose default would upload to Central.
+      - name: Build and sign the release
+        if: steps.published.outputs.published != 'true'
+        env:
+          PGP_PASSPHRASE: ${{ secrets.PGP_PASSPHRASE }}
+          PGP_SECRET: ${{ secrets.PGP_SECRET }}
+          CI_SONATYPE_RELEASE: version
+        run: sbt "-Dreasoning.release.local=$RUNNER_TEMP/release" ci-release
+      - name: The four modules and nothing else
+        if: steps.published.outputs.published != 'true'
+        run: |
+          set -euo pipefail
+          # A fifth would be a name published for good.
+          modules="$(find "$RUNNER_TEMP/release" -name '*.pom' | sed 's|.*/\(ankka-reasoning-[a-z]*\)_3-.*|\1|' | sort | tr '\n' ' ')"
+          [ "$modules" = "ankka-reasoning-belief ankka-reasoning-graph ankka-reasoning-market ankka-reasoning-process " ] || { echo "::error::the release holds '$modules'"; exit 1; }
+      - name: A token for ankka-cloud/maven
+        id: token
+        if: steps.published.outputs.published != 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ankka-cloud
+          repositories: maven
+          permission-contents: write
+      - name: Publish to maven.ankka.cloud
+        if: steps.published.outputs.published != 'true'
+        env:
+          MAVEN_REPO_TOKEN: ${{ steps.token.outputs.token }}
+        run: .github/maven-publish.sh "$RUNNER_TEMP/release" "ankka-reasoning ${GITHUB_REF_NAME#v}"
+      - name: Upload the same files to Maven Central
+        if: steps.published.outputs.published != 'true' && vars.PUBLISH_TO_CENTRAL == 'true'
+        env:
+          SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
+          SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
+        run: .github/central-upload.sh "$RUNNER_TEMP/release" ankka-reasoning ankka-reasoning-graph_3 "${GITHUB_REF_NAME#v}"
+
+  image:
+    # The service's image to GitHub Container Registry, tagged with the release version and
+    # `latest`, pushed with the workflow's own token. The image carries
+    # org.opencontainers.image.source naming this repository (build.sbt), which links the package to
+    # it. Then the two files a deployment of this version starts from are attached to the release:
+    # the service descriptor, naming this image and the ankka version it was built against, and the
+    # graph sink's, naming the sink image the build pins.
+    if: ${{ !contains(github.ref_name, '-') }}
+    needs: release-page
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write   # the release's assets
+      packages: write   # the image, to this repository's packages on ghcr.io
+    env:
+      DOCKER_REPOSITORY: ghcr.io/ankka-cloud
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # dynver needs the tags: Docker / version is the release version
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - uses: ./.github/actions/maven-central-mirror
+      - name: The version comes from a clean tree, or not at all
+        run: |
+          git update-index -q --refresh
+          git diff-index --quiet HEAD -- || { echo "::error::working tree is dirty"; git status --porcelain; exit 1; }
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push the image, and render the descriptor that names it
+        run: sbt service/Docker/publish deployDescriptors
+      - name: The image pushed is the tag's, and the descriptor names it
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          image="$DOCKER_REPOSITORY/ankka-reasoning:$version"
+          # Built under any other version, this tag would not exist in the local daemon.
+          docker image inspect "$image" --format '{{.Id}}'
+          docker manifest inspect "$image" >/dev/null
+          grep -n "\"image\": \"$image\"" target/deploy/service.json || { echo "::error::the descriptor does not name $image"; cat target/deploy/service.json; exit 1; }
+      - name: Attach the two descriptors to the tag's release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          # Where the broker and the graph database are is the cluster's to say, so those two
+          # placeholders are left in; the deploy page says how they are filled.
+          cp target/deploy/service.json "$RUNNER_TEMP/ankka-reasoning-$version-service.json"
+          cp target/deploy/graph-sink.json "$RUNNER_TEMP/ankka-reasoning-$version-graph-sink.json"
+          gh release upload "$GITHUB_REF_NAME" \
+            "$RUNNER_TEMP/ankka-reasoning-$version-service.json" \
+            "$RUNNER_TEMP/ankka-reasoning-$version-graph-sink.json" \
+            --clobber
+
+  marketplace:
+    # The Claude Code marketplace is ankka-cloud/ankka-marketplace, one plugin per project.
+    # This job clones it, replaces `plugins/ankka-reasoning/` with the rendered plugin, writes this
+    # project's entry into the manifest's `plugins` list without touching the others, and pushes an
+    # ordinary commit — never a force push, which would erase the other projects' plugins. The
+    # manifest's name, owner and description, and the README, are ankka's, published by ankka's own
+    # release.
+    #
+    # It pushes as the ankka-release GitHub App (release-access.yml), because the workflow's own token has
+    # no access to another repository.
+    needs: access
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # With credentials persisted, git would use the workflow's own token for every github.com
+          # URL and the push below would authenticate as github-actions[bot] and be refused.
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          python-version: "3.12"
+      # The committed plugin must be the one the pages render to: a stale plugin is a failed
+      # release, not a stale marketplace.
+      - run: uv run --project tools/docs docs check
+      - name: A token for ankka-cloud/ankka-marketplace
+        id: token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ankka-cloud
+          repositories: ankka-marketplace
+          permission-contents: write
+      - env:
+          RELEASE_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          remote="https://x-access-token:${RELEASE_TOKEN}@github.com/ankka-cloud/ankka-marketplace.git"
+          # The plugin's version is the release whose documentation it carries: 0.0.0 in the tree,
+          # written here, so no tracked file is rewritten by the build.
+          sed -i "s/\"version\": \"0.0.0\"/\"version\": \"$version\"/" marketplace/plugins/ankka-reasoning/.claude-plugin/plugin.json
+          grep -n "\"version\": \"$version\"" marketplace/plugins/ankka-reasoning/.claude-plugin/plugin.json
+          # A full clone, not --depth 1: when another project's release lands between the clone and the push,
+          # the retry rebases, and git refuses to push a tag from a shallow clone across that boundary.
+          git clone "$remote" "$RUNNER_TEMP/marketplace"
+          cd "$RUNNER_TEMP/marketplace"
+          git config user.name "ankka-reasoning release"
+          git config user.email "release@ankka-reasoning.invalid"
+          rm -rf plugins/ankka-reasoning
+          mkdir -p plugins
+          cp -R "$GITHUB_WORKSPACE/marketplace/plugins/ankka-reasoning" plugins/ankka-reasoning
+          # The entry is the plugin's own manifest, as the marketplace lists it; every other entry is
+          # another project's and is kept as found. The list is sorted so the file is the same
+          # whichever project released last.
+          entry="$(jq -c '{name, source: ("./plugins/" + .name), description, version}' plugins/ankka-reasoning/.claude-plugin/plugin.json)"
+          jq --argjson entry "$entry" \
+            '.plugins = ([.plugins[] | select(.name != $entry.name)] + [$entry] | sort_by(.name))' \
+            .claude-plugin/marketplace.json > "$RUNNER_TEMP/manifest.json"
+          mv "$RUNNER_TEMP/manifest.json" .claude-plugin/marketplace.json
+          jq . .claude-plugin/marketplace.json
+          git add -A
+          # A re-run of the tag finds the marketplace already holding this version: nothing to
+          # commit, and that is success.
+          if git diff --cached --quiet; then
+            echo "the marketplace already holds ankka-reasoning $version"
+          else
+            git commit -m "ankka-reasoning $version"
+            # Another project's release may have pushed since the clone; rebase onto it and try again.
+            for attempt in 1 2 3; do
+              git push "$remote" HEAD:main && break
+              [ "$attempt" = 3 ] && exit 1
+              git pull --rebase "$remote" main
+            done
+          fi
+          git tag -f "ankka-reasoning-${GITHUB_REF_NAME}"
+          git push --force "$remote" "ankka-reasoning-${GITHUB_REF_NAME}"
